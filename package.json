@@ -2,6 +2,7 @@
   "name": "@meteora-ag/presale",
   "version": "0.1.1",
   "description": "Presale client for Meteora AG",
+  "license": "MIT",
   "main": "./dist/index.js",
   "module": "./dist/index.mjs",
   "source": "./src/index.ts",
