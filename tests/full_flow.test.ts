@@ -8,58 +8,56 @@ import {
   TOKEN_PROGRAM_ID,
 } from "@solana/spl-token";
 import {
-  Connection,
   Keypair,
   LAMPORTS_PER_SOL,
   PublicKey,
   SystemProgram,
-  Transaction,
 } from "@solana/web3.js";
 import BN from "bn.js";
 import Decimal from "decimal.js";
+import { LiteSVM } from "litesvm";
 import { WhitelistedWallet } from "../libs/merkle_tree";
-import { ILockedVestingArgs, Presale, Rounding } from "../src";
+import { ILockedVestingArgs, Rounding } from "../src";
 import {
+  airdrop,
   claim,
   closeEscrow,
   createEscrowWithProof,
-  createLiteSvmConnection,
   deposit,
   initializeMerkleRootConfigs,
   initializeSvm,
   initPermissionedMerkleTreeFixedPricePresale,
+  loadPresale,
   performUnsoldBaseTokenAction,
-  presaleProgramId,
+  sendInstructions,
   waitUntilTimestamp,
   withdraw,
 } from "./utils";
 
 describe("Full Flow Tests", () => {
-  let connection: Connection;
+  let svm: LiteSVM;
   let userKeypair: Keypair;
   let tokenMint: PublicKey;
 
   const baseDecimals = 9;
 
   beforeEach(async () => {
-    connection = createLiteSvmConnection(initializeSvm());
+    svm = initializeSvm();
     userKeypair = Keypair.generate();
-    let txSig = await connection.requestAirdrop(userKeypair.publicKey, 100e9);
-    await connection.confirmTransaction(txSig, connection.commitment);
+    airdrop(svm, userKeypair.publicKey, 100e9);
 
     const mintKeypair = Keypair.generate();
     tokenMint = mintKeypair.publicKey;
 
-    const minRentLamports = await connection.getMinimumBalanceForRentExemption(
-      MINT_SIZE,
-      connection.commitment
+    const minRentLamports = Number(
+      svm.minimumBalanceForRentExemption(BigInt(MINT_SIZE))
     );
 
     const createMintAccountIx = SystemProgram.createAccount({
       fromPubkey: userKeypair.publicKey,
       newAccountPubkey: mintKeypair.publicKey,
       space: MINT_SIZE,
-      lamports: Number(minRentLamports.toString()),
+      lamports: minRentLamports,
       programId: TOKEN_PROGRAM_ID,
     });
 
@@ -93,23 +91,12 @@ describe("Full Flow Tests", () => {
       TOKEN_PROGRAM_ID
     );
 
-    let latestBlockhash = await connection.getLatestBlockhash(
-      connection.commitment
+    sendInstructions(
+      svm,
+      [createMintAccountIx, initializeMintIx, createUserMintAtaIx, mintToIx],
+      userKeypair.publicKey,
+      [userKeypair, mintKeypair]
     );
-
-    let tx = new Transaction({
-      ...latestBlockhash,
-      feePayer: userKeypair.publicKey,
-    }).add(
-      createMintAccountIx,
-      initializeMintIx,
-      createUserMintAtaIx,
-      mintToIx
-    );
-    tx.sign(userKeypair, mintKeypair);
-
-    txSig = await connection.sendRawTransaction(tx.serialize());
-    await connection.confirmTransaction(txSig, connection.commitment);
   });
 
   describe("Fixed price permissioned presale (merkle tree)", () => {
@@ -144,7 +131,7 @@ describe("Full Flow Tests", () => {
       ];
 
       const presaleAddress = await initPermissionedMerkleTreeFixedPricePresale(
-        connection,
+        svm,
         presaleMinimumCap,
         presaleMaximumCap,
         new BN(presaleStartTime),
@@ -161,28 +148,24 @@ describe("Full Flow Tests", () => {
 
       console.log("Presale Address:", presaleAddress.toBase58());
 
-      const presale = await Presale.create(
-        connection,
-        presaleAddress,
-        presaleProgramId
-      );
+      const presale = loadPresale(svm, presaleAddress);
 
       await initializeMerkleRootConfigs(
-        connection,
+        svm,
         presale,
         whitelistWallets,
         userKeypair
       );
 
       await waitUntilTimestamp(
-        connection,
+        svm,
         presale.presaleAccount.presaleStartTime.toNumber()
       );
 
       console.log("Presale started, create escrow...");
 
       const escrowAddress = await createEscrowWithProof(
-        connection,
+        svm,
         presale,
         presaleAddress,
         userKeypair,
@@ -195,14 +178,14 @@ describe("Full Flow Tests", () => {
         presale,
         userKeypair,
         presale.presaleAccount.presaleMaximumCap.divn(2),
-        connection
+        svm
       );
 
       await withdraw(
         presale,
         userKeypair,
         presale.presaleAccount.presaleMaximumCap.divn(4),
-        connection
+        svm
       );
 
       console.log("Deposit with max cap");
@@ -211,26 +194,26 @@ describe("Full Flow Tests", () => {
         presale,
         userKeypair,
         presale.presaleAccount.presaleMaximumCap,
-        connection
+        svm
       );
 
       await waitUntilTimestamp(
-        connection,
+        svm,
         presale.presaleAccount.presaleEndTime.toNumber()
       );
 
-      await performUnsoldBaseTokenAction(presale, userKeypair, connection);
+      await performUnsoldBaseTokenAction(presale, userKeypair, svm);
 
-      await claim(presale, userKeypair, connection);
+      await claim(presale, userKeypair, svm);
 
       await waitUntilTimestamp(
-        connection,
+        svm,
         presale.presaleAccount.vestingEndTime.toNumber()
       );
 
-      await claim(presale, userKeypair, connection);
+      await claim(presale, userKeypair, svm);
 
-      await closeEscrow(presale, userKeypair, connection);
+      await closeEscrow(presale, userKeypair, svm);
     }).timeout(1000 * 120); // 2 minutes timeout
   });
 });

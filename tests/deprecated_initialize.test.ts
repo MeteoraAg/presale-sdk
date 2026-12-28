@@ -6,56 +6,55 @@ import {
   MINT_SIZE,
   NATIVE_MINT,
   TOKEN_PROGRAM_ID,
+  unpackMint,
 } from "@solana/spl-token";
 import {
-  Connection,
   Keypair,
   LAMPORTS_PER_SOL,
   PublicKey,
   SystemProgram,
-  Transaction,
+  TransactionInstruction,
 } from "@solana/web3.js";
 import BN from "bn.js";
 import Decimal from "decimal.js";
 import { expect } from "chai";
+import { LiteSVM } from "litesvm";
 import {
+  createInitializeFcfsPresaleIx,
+  createInitializeFixedPricePresaleArgsIx,
   ILockedVestingArgs,
-  Presale,
   Rounding,
+  uiPriceToQPrice,
   UnsoldTokenAction,
   WhitelistMode,
 } from "../src";
 import {
-  createLiteSvmConnection,
+  airdrop,
+  createPresaleProgram,
+  fetchAccountInfo,
+  getSvmTimestamp,
   initializeSvm,
-  presaleProgramId,
+  sendInstructions,
 } from "./utils";
 
 async function setupMint(
-  connection: Connection,
+  svm: LiteSVM,
   userKeypair: Keypair
 ): Promise<PublicKey> {
   const mintKeypair = Keypair.generate();
-  const minRentLamports = await connection.getMinimumBalanceForRentExemption(
-    MINT_SIZE,
-    connection.commitment
+  const minRentLamports = Number(
+    svm.minimumBalanceForRentExemption(BigInt(MINT_SIZE))
   );
   const userMintAta = getAssociatedTokenAddressSync(
     mintKeypair.publicKey,
     userKeypair.publicKey
   );
-  const latestBlockhash = await connection.getLatestBlockhash(
-    connection.commitment
-  );
-  const tx = new Transaction({
-    ...latestBlockhash,
-    feePayer: userKeypair.publicKey,
-  }).add(
+  const instructions = [
     SystemProgram.createAccount({
       fromPubkey: userKeypair.publicKey,
       newAccountPubkey: mintKeypair.publicKey,
       space: MINT_SIZE,
-      lamports: Number(minRentLamports.toString()),
+      lamports: minRentLamports,
       programId: TOKEN_PROGRAM_ID,
     }),
     createInitializeMint2Instruction(
@@ -78,24 +77,25 @@ async function setupMint(
       BigInt(1_000_000) * BigInt(LAMPORTS_PER_SOL),
       [],
       TOKEN_PROGRAM_ID
-    )
-  );
-  tx.sign(userKeypair, mintKeypair);
-  const txSig = await connection.sendRawTransaction(tx.serialize());
-  await connection.confirmTransaction(txSig, connection.commitment);
+    ),
+  ];
+  sendInstructions(svm, instructions, userKeypair.publicKey, [
+    userKeypair,
+    mintKeypair,
+  ]);
   return mintKeypair.publicKey;
 }
 
-async function expectDeprecatedTransaction(
-  connection: Connection,
-  tx: Transaction,
-  signers: Keypair[]
+function expectDeprecatedInstruction(
+  svm: LiteSVM,
+  instruction: TransactionInstruction,
+  userKeypair: Keypair
 ) {
-  tx.sign(...signers);
   let error: unknown;
   try {
-    const txSig = await connection.sendRawTransaction(tx.serialize());
-    await connection.confirmTransaction(txSig, connection.commitment);
+    sendInstructions(svm, [instruction], userKeypair.publicKey, [
+      userKeypair,
+    ]);
   } catch (e) {
     error = e;
   }
@@ -107,7 +107,7 @@ async function expectDeprecatedTransaction(
 }
 
 describe("Deprecated initialize instructions", () => {
-  let connection: Connection;
+  let svm: LiteSVM;
   let userKeypair: Keypair;
   let baseMint: PublicKey;
 
@@ -119,90 +119,77 @@ describe("Deprecated initialize instructions", () => {
   };
 
   beforeEach(async () => {
-    connection = createLiteSvmConnection(initializeSvm());
+    svm = initializeSvm();
     userKeypair = Keypair.generate();
-    const txSig = await connection.requestAirdrop(
-      userKeypair.publicKey,
-      100e9
-    );
-    await connection.confirmTransaction(txSig, connection.commitment);
-    baseMint = await setupMint(connection, userKeypair);
+    airdrop(svm, userKeypair.publicKey, 100e9);
+    baseMint = await setupMint(svm, userKeypair);
   });
 
   it("initialize_fixed_price_presale_args returns DeprecatedInstruction", async () => {
-    const now = Math.floor(Date.now() / 1000);
-    const tx = await Presale.createFixedPricePresale(
-      connection,
-      presaleProgramId,
-      {
-        presaleArgs: {
-          presaleMinimumCap: new BN(LAMPORTS_PER_SOL),
-          presaleMaximumCap: new BN(10 * LAMPORTS_PER_SOL),
-          presaleStartTime: new BN(now),
-          presaleEndTime: new BN(now + 60),
-          whitelistMode: WhitelistMode.PermissionWithMerkleProof,
-          unsoldTokenAction: UnsoldTokenAction.Refund,
-          disableEarlierPresaleEndOnceCapReached: false,
-        },
-        lockedVestingArgs,
-        basePubkey: userKeypair.publicKey,
-        baseMintPubkey: baseMint,
-        quoteMintPubkey: NATIVE_MINT,
-        creatorPubkey: userKeypair.publicKey,
-        feePayerPubkey: userKeypair.publicKey,
-        presaleRegistries: [
-          {
-            buyerMinimumDepositCap: new BN(LAMPORTS_PER_SOL),
-            buyerMaximumDepositCap: new BN(10 * LAMPORTS_PER_SOL),
-            presaleSupply: new BN(500_000).mul(new BN(LAMPORTS_PER_SOL)),
-            depositFeeBps: new BN(10),
-          },
-        ],
-      },
-      {
-        price: new Decimal(0.01),
-        disableWithdraw: false,
-        rounding: Rounding.Up,
-      },
-      false
+    const program = createPresaleProgram(svm);
+    const baseMintAccount = fetchAccountInfo(svm, baseMint)!;
+    const quoteMintAccount = fetchAccountInfo(svm, NATIVE_MINT)!;
+    const baseDecimals = unpackMint(
+      baseMint,
+      baseMintAccount,
+      baseMintAccount.owner
+    ).decimals;
+    const quoteDecimals = unpackMint(
+      NATIVE_MINT,
+      quoteMintAccount,
+      quoteMintAccount.owner
+    ).decimals;
+    const qPrice = uiPriceToQPrice(
+      new Decimal(0.01).toNumber(),
+      baseDecimals,
+      quoteDecimals,
+      Rounding.Up
     );
 
-    await expectDeprecatedTransaction(connection, tx, [userKeypair]);
+    const instruction = await createInitializeFixedPricePresaleArgsIx({
+      program,
+      baseMintPubkey: baseMint,
+      quoteMintPubkey: NATIVE_MINT,
+      basePubkey: userKeypair.publicKey,
+      ownerPubkey: userKeypair.publicKey,
+      feePayerPubkey: userKeypair.publicKey,
+      qPrice,
+      disableWithdraw: false,
+    });
+
+    expectDeprecatedInstruction(svm, instruction, userKeypair);
   });
 
   it("initialize_presale returns DeprecatedInstruction", async () => {
-    const now = Math.floor(Date.now() / 1000);
-    const tx = await Presale.createFcfsPresale(
-      connection,
-      presaleProgramId,
-      {
-        presaleArgs: {
-          presaleMinimumCap: new BN(LAMPORTS_PER_SOL),
-          presaleMaximumCap: new BN(10 * LAMPORTS_PER_SOL),
-          presaleStartTime: new BN(now),
-          presaleEndTime: new BN(now + 60),
-          whitelistMode: WhitelistMode.PermissionWithMerkleProof,
-          unsoldTokenAction: UnsoldTokenAction.Refund,
-          disableEarlierPresaleEndOnceCapReached: false,
-        },
-        lockedVestingArgs,
-        basePubkey: userKeypair.publicKey,
-        baseMintPubkey: baseMint,
-        quoteMintPubkey: NATIVE_MINT,
-        creatorPubkey: userKeypair.publicKey,
-        feePayerPubkey: userKeypair.publicKey,
-        presaleRegistries: [
-          {
-            buyerMinimumDepositCap: new BN(1),
-            buyerMaximumDepositCap: new BN(10 * LAMPORTS_PER_SOL),
-            presaleSupply: new BN(500_000).mul(new BN(LAMPORTS_PER_SOL)),
-            depositFeeBps: new BN(10),
-          },
-        ],
+    const program = createPresaleProgram(svm);
+    const now = getSvmTimestamp(svm);
+    const instruction = await createInitializeFcfsPresaleIx({
+      program,
+      presaleArgs: {
+        presaleMinimumCap: new BN(LAMPORTS_PER_SOL),
+        presaleMaximumCap: new BN(10 * LAMPORTS_PER_SOL),
+        presaleStartTime: new BN(now),
+        presaleEndTime: new BN(now + 60),
+        whitelistMode: WhitelistMode.PermissionWithMerkleProof,
+        unsoldTokenAction: UnsoldTokenAction.Refund,
+        disableEarlierPresaleEndOnceCapReached: false,
       },
-      false
-    );
+      lockedVestingArgs,
+      basePubkey: userKeypair.publicKey,
+      baseMintPubkey: baseMint,
+      quoteMintPubkey: NATIVE_MINT,
+      creatorPubkey: userKeypair.publicKey,
+      feePayerPubkey: userKeypair.publicKey,
+      presaleRegistries: [
+        {
+          buyerMinimumDepositCap: new BN(1),
+          buyerMaximumDepositCap: new BN(10 * LAMPORTS_PER_SOL),
+          presaleSupply: new BN(500_000).mul(new BN(LAMPORTS_PER_SOL)),
+          depositFeeBps: new BN(10),
+        },
+      ],
+    });
 
-    await expectDeprecatedTransaction(connection, tx, [userKeypair]);
+    expectDeprecatedInstruction(svm, instruction, userKeypair);
   });
 });
