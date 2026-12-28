@@ -13,7 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Sync IDL with program upgrade to Anchor 1.2.2 and Solana 4.1.2: adds `DeprecatedInstruction` error (code 6045) and removes `event_authority` PDA metadata from the IDL.
+- Tests run on LiteSVM via `pnpm test` without an external validator; removed the `start-validator` script.
+
 ### Deprecated
+
+- `createProrataPresale`, `createFcfsPresale`, `createFixedPricePresale`, and the underlying `createInitialize*PresaleIx` builders. `initialize_presale` and `initialize_fixed_price_presale_args` are deprecated on-chain and return `DeprecatedInstruction` (error code 6045).
 
 ### Removed
 

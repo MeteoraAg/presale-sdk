@@ -52,6 +52,8 @@ presSVxnf9UU8jMxhgSMqaRwNiT36qeBdNeTRKjTdbj
 
 ## Usage
 
+> `createProrataPresale`, `createFcfsPresale`, and `createFixedPricePresale` are deprecated. `initialize_presale` and `initialize_fixed_price_presale_args` are deprecated on-chain and return `DeprecatedInstruction` (error code 6045).
+
 | Function                                | Description                                                                                          | Example                                                                                                                                                                                                                                                                                                     |
 | --------------------------------------- | ---------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | createProrataPresale                    | Create a prorata presale                                                                             | [initialize_prorata_presale.ts](./examples/initialize_presale/initialize_prorata_presale.ts)                                                                                                                                                                                                                |

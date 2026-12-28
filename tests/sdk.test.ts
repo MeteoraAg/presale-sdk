@@ -8,58 +8,55 @@ import {
   TOKEN_PROGRAM_ID,
 } from "@solana/spl-token";
 import {
-  Connection,
   Keypair,
   LAMPORTS_PER_SOL,
   PublicKey,
   SystemProgram,
-  Transaction,
 } from "@solana/web3.js";
 import BN from "bn.js";
 import { expect } from "chai";
 import Decimal from "decimal.js";
+import { LiteSVM } from "litesvm";
 import { WhitelistedWallet } from "../libs/merkle_tree";
+import { ILockedVestingArgs, Rounding } from "../src";
 import {
-  getOnChainTimestamp,
-  ILockedVestingArgs,
-  Presale,
-  Rounding,
-} from "../src";
-import {
+  airdrop,
   createEscrowWithProof,
   deposit,
+  fetchEscrowWrapper,
+  getSvmTimestamp,
   initializeMerkleRootConfigs,
+  initializeSvm,
   initPermissionedMerkleTreeFixedPricePresale,
-  presaleProgramId,
+  loadPresale,
+  sendInstructions,
   waitUntilTimestamp,
 } from "./utils";
 
-const connection = new Connection("http://127.0.0.1:8899", "processed");
-
 describe("SDK test", () => {
+  let svm: LiteSVM;
   let userKeypair: Keypair;
   let tokenMint: PublicKey;
 
   const baseDecimals = 9;
 
   before(async () => {
+    svm = initializeSvm();
     userKeypair = Keypair.generate();
-    let txSig = await connection.requestAirdrop(userKeypair.publicKey, 100e9);
-    await connection.confirmTransaction(txSig, connection.commitment);
+    airdrop(svm, userKeypair.publicKey, 100e9);
 
     const mintKeypair = Keypair.generate();
     tokenMint = mintKeypair.publicKey;
 
-    const minRentLamports = await connection.getMinimumBalanceForRentExemption(
-      MINT_SIZE,
-      connection.commitment
+    const minRentLamports = Number(
+      svm.minimumBalanceForRentExemption(BigInt(MINT_SIZE))
     );
 
     const createMintAccountIx = SystemProgram.createAccount({
       fromPubkey: userKeypair.publicKey,
       newAccountPubkey: mintKeypair.publicKey,
       space: MINT_SIZE,
-      lamports: Number(minRentLamports.toString()),
+      lamports: minRentLamports,
       programId: TOKEN_PROGRAM_ID,
     });
 
@@ -93,23 +90,12 @@ describe("SDK test", () => {
       TOKEN_PROGRAM_ID
     );
 
-    let latestBlockhash = await connection.getLatestBlockhash(
-      connection.commitment
+    sendInstructions(
+      svm,
+      [createMintAccountIx, initializeMintIx, createUserMintAtaIx, mintToIx],
+      userKeypair.publicKey,
+      [userKeypair, mintKeypair]
     );
-
-    let tx = new Transaction({
-      ...latestBlockhash,
-      feePayer: userKeypair.publicKey,
-    }).add(
-      createMintAccountIx,
-      initializeMintIx,
-      createUserMintAtaIx,
-      mintToIx
-    );
-    tx.sign(userKeypair, mintKeypair);
-
-    txSig = await connection.sendRawTransaction(tx.serialize());
-    await connection.confirmTransaction(txSig, connection.commitment);
   });
 
   // TODO: test each functions in the SDK
@@ -149,7 +135,7 @@ describe("SDK test", () => {
       ];
 
       presaleAddress = await initPermissionedMerkleTreeFixedPricePresale(
-        connection,
+        svm,
         presaleMinimumCap,
         presaleMaximumCap,
         new BN(presaleStartTime),
@@ -166,28 +152,24 @@ describe("SDK test", () => {
 
       console.log("Presale Address:", presaleAddress.toBase58());
 
-      const presale = await Presale.create(
-        connection,
-        presaleAddress,
-        presaleProgramId
-      );
+      const presale = loadPresale(svm, presaleAddress);
 
       await initializeMerkleRootConfigs(
-        connection,
+        svm,
         presale,
         whitelistWallets,
         userKeypair
       );
 
       await waitUntilTimestamp(
-        connection,
+        svm,
         presale.presaleAccount.presaleStartTime.toNumber()
       );
 
       console.log("Presale started, create escrow...");
 
       escrowAddress = await createEscrowWithProof(
-        connection,
+        svm,
         presale,
         presaleAddress,
         userKeypair,
@@ -200,46 +182,43 @@ describe("SDK test", () => {
         presale,
         userKeypair,
         presale.presaleAccount.presaleMaximumCap,
-        connection
+        svm
       );
 
       await waitUntilTimestamp(
-        connection,
+        svm,
         presale.presaleAccount.presaleEndTime.toNumber()
       );
     });
 
     it("Calculate pending claimable amount correctly", async () => {
-      const presale = await Presale.create(
-        connection,
-        presaleAddress,
-        presaleProgramId
-      );
+      const presale = loadPresale(svm, presaleAddress);
 
-      const escrow = await presale
-        .getPresaleEscrowByOwner(userKeypair.publicKey)
-        .then((e) => e[0]);
+      const escrow = fetchEscrowWrapper(svm, presale, userKeypair.publicKey);
+      if (!escrow) {
+        throw new Error("Escrow account not found");
+      }
 
-      let timestamp = await getOnChainTimestamp(connection);
+      let timestamp = getSvmTimestamp(svm);
 
       let claimableAmount = escrow.getPendingClaimableRawAmount(
         presale.getParsedPresale(),
-        Number(timestamp.toString())
+        timestamp
       );
 
       expect(claimableAmount.eq(new BN(0))).to.be.true;
 
       console.log("Waiting for lock period to end...");
       await waitUntilTimestamp(
-        connection,
+        svm,
         presale.presaleAccount.vestingStartTime.toNumber() + 1
       );
 
-      timestamp = await getOnChainTimestamp(connection);
+      timestamp = getSvmTimestamp(svm);
 
       claimableAmount = escrow.getPendingClaimableRawAmount(
         presale.getParsedPresale(),
-        Number(timestamp.toString())
+        timestamp
       );
 
       console.log(

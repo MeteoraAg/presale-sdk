@@ -1,126 +1,225 @@
-import { Connection, Keypair, PublicKey } from "@solana/web3.js";
+import { Keypair, PublicKey } from "@solana/web3.js";
 import {
   calculateDepositFeeIncludedAmount,
   calculateMinimumQuoteAmountForBaseLamport,
+  createClaimIx,
+  createCloseEscrowIx,
+  createDepositIx,
+  createMerkleRootConfigIx,
+  createPerformUnsoldBaseTokenActionIx,
+  createPermissionedEscrowWithMerkleProofIx,
+  createWithdrawIx,
   deriveEscrow,
   deriveMerkleRootConfig,
   derivePresale,
-  getOnChainTimestamp,
+  derivePresaleAuthority,
+  derivePresaleVault,
+  deriveQuoteTokenVault,
   ILockedVestingArgs,
   Presale,
+  PresaleAccount,
+  PresaleProgram,
   Rounding,
+  TransferHookAccountInfo,
+  uiPriceToQPrice,
   UnsoldTokenAction,
   WhitelistMode,
 } from "../../src";
 import BN from "bn.js";
 import { expect } from "chai";
 import {
+  AccountLayout,
   getAssociatedTokenAddressSync,
+  NATIVE_MINT,
+  TOKEN_2022_PROGRAM_ID,
   unpackAccount,
   unpackMint,
 } from "@solana/spl-token";
-import { WhitelistedWallet } from "../../libs/merkle_tree";
+import { BalanceTree, WhitelistedWallet } from "../../libs/merkle_tree";
 import Decimal from "decimal.js";
+import { LiteSVM } from "litesvm";
+import { EscrowAccount } from "../../src/type";
+import { EscrowWrapper } from "../../src/accounts/escrow_wrapper";
+import {
+  createPresaleProgram,
+  fetchAccountInfo,
+  getSvmTimestamp,
+  sendInstructions,
+  setAccount,
+  warpToTimestamp,
+} from "./svm";
 
 export const presaleProgramId = new PublicKey(
   "presSVxnf9UU8jMxhgSMqaRwNiT36qeBdNeTRKjTdbj"
 );
 
+function emptyTransferHookInfo(): TransferHookAccountInfo {
+  return {
+    slices: [],
+    extraAccountMetas: [],
+  };
+}
+
+export function fetchPresaleAccount(
+  svm: LiteSVM,
+  program: PresaleProgram,
+  presaleAddress: PublicKey
+): PresaleAccount {
+  const accountInfo = fetchAccountInfo(svm, presaleAddress);
+  if (!accountInfo) {
+    throw new Error("Presale account not found");
+  }
+  return program.coder.accounts.decode("presale", accountInfo.data);
+}
+
+export function refetchPresale(svm: LiteSVM, presale: Presale) {
+  presale.presaleAccount = fetchPresaleAccount(
+    svm,
+    presale.program,
+    presale.presaleAddress
+  );
+}
+
+export function fetchEscrowWrapper(
+  svm: LiteSVM,
+  presale: Presale,
+  owner: PublicKey,
+  registryIndex = new BN(0)
+): EscrowWrapper | null {
+  const escrowAddress = deriveEscrow(
+    presale.presaleAddress,
+    owner,
+    registryIndex,
+    presale.program.programId
+  );
+  const accountInfo = fetchAccountInfo(svm, escrowAddress);
+  if (!accountInfo) {
+    return null;
+  }
+  const escrowAccount: EscrowAccount = presale.program.coder.accounts.decode(
+    "escrow",
+    accountInfo.data
+  );
+  return new EscrowWrapper(
+    escrowAccount,
+    presale.presaleAccount,
+    presale.baseMint.decimals,
+    presale.quoteMint.decimals
+  );
+}
+
+export function loadPresale(
+  svm: LiteSVM,
+  presaleAddress: PublicKey,
+  program?: PresaleProgram
+): Presale {
+  const presaleProgram = program ?? createPresaleProgram(svm);
+  const presaleAccount = fetchPresaleAccount(
+    svm,
+    presaleProgram,
+    presaleAddress
+  );
+  const baseMintAccountInfo = fetchAccountInfo(svm, presaleAccount.baseMint);
+  const quoteMintAccountInfo = fetchAccountInfo(svm, presaleAccount.quoteMint);
+  if (!baseMintAccountInfo || !quoteMintAccountInfo) {
+    throw new Error("Mint account not found");
+  }
+  const baseMint = unpackMint(
+    presaleAccount.baseMint,
+    baseMintAccountInfo,
+    baseMintAccountInfo.owner
+  );
+  const quoteMint = unpackMint(
+    presaleAccount.quoteMint,
+    quoteMintAccountInfo,
+    quoteMintAccountInfo.owner
+  );
+  return new Presale(
+    presaleProgram,
+    presaleAddress,
+    presaleAccount,
+    baseMint,
+    quoteMint,
+    emptyTransferHookInfo(),
+    emptyTransferHookInfo(),
+    false
+  );
+}
+
 export async function closeEscrow(
   presale: Presale,
   userKeypair: Keypair,
-  connection: Connection,
+  svm: LiteSVM,
   registryIndex?: BN
 ) {
-  await presale.refetchState();
-
-  let closeEscrowTx = await presale.closeEscrow({
+  refetchPresale(svm, presale);
+  const index = registryIndex ?? new BN(0);
+  const closeEscrowIx = await createCloseEscrowIx({
+    presaleProgram: presale.program,
+    presaleAddress: presale.presaleAddress,
     owner: userKeypair.publicKey,
-    registryIndex: registryIndex ?? new BN(0),
+    registryIndex: index,
   });
 
-  closeEscrowTx.sign(userKeypair);
-  const latestBlockhash = await connection.getLatestBlockhash(
-    connection.commitment
-  );
-
-  closeEscrowTx.recentBlockhash = latestBlockhash.blockhash;
-  closeEscrowTx.feePayer = userKeypair.publicKey;
-
-  const txSig = await connection.sendRawTransaction(closeEscrowTx.serialize());
+  const txSig = sendInstructions(svm, [closeEscrowIx], userKeypair.publicKey, [
+    userKeypair,
+  ]);
   console.log("Close Escrow Tx Sig:", txSig);
-
-  await connection.confirmTransaction(
-    {
-      ...latestBlockhash,
-      signature: txSig,
-    },
-    connection.commitment
-  );
   console.log("Close escrow successful!");
 
   const escrowAddress = deriveEscrow(
     presale.presaleAddress,
     userKeypair.publicKey,
-    registryIndex ?? new BN(0),
-    presaleProgramId
+    index,
+    presale.program.programId
   );
-
-  const escrowAccountInfo = await connection.getAccountInfo(escrowAddress);
-  expect(escrowAccountInfo).to.be.null;
+  expect(fetchAccountInfo(svm, escrowAddress)).to.be.null;
 }
 
 export async function claim(
   presale: Presale,
   userKeypair: Keypair,
-  connection: Connection
+  svm: LiteSVM
 ) {
-  await presale.refetchState();
+  refetchPresale(svm, presale);
 
   const userBaseTokenAddress = getAssociatedTokenAddressSync(
     presale.presaleAccount.baseMint,
     userKeypair.publicKey
   );
 
-  const beforeUserBaseTokenAccount = await connection.getAccountInfo(
+  const beforeUserBaseTokenAccount = fetchAccountInfo(
+    svm,
     userBaseTokenAddress
   );
 
-  let escrowState = await presale
-    .getPresaleEscrowByOwner(userKeypair.publicKey)
-    .then((escrows) => escrows[0]);
+  let escrowState = fetchEscrowWrapper(svm, presale, userKeypair.publicKey);
+  if (!escrowState) {
+    throw new Error("Escrow account not found");
+  }
 
   const pendingClaimableAmount = escrowState.getPendingClaimableRawAmount(
     presale.getParsedPresale(),
-    await getOnChainTimestamp(connection).then((ts) => Number(ts))
+    getSvmTimestamp(svm)
   );
 
-  let claimTx = await presale.claim({
+  const claimIxs = await createClaimIx({
+    presaleProgram: presale.program,
+    presaleAddress: presale.presaleAddress,
+    presaleAccount: presale.presaleAccount,
     owner: userKeypair.publicKey,
+    transferHookAccountInfo: emptyTransferHookInfo(),
     registryIndex: new BN(0),
   });
 
-  claimTx.sign(userKeypair);
-  const latestBlockhash = await connection.getLatestBlockhash(
-    connection.commitment
-  );
-
-  claimTx.recentBlockhash = latestBlockhash.blockhash;
-  claimTx.feePayer = userKeypair.publicKey;
-
-  const txSig = await connection.sendRawTransaction(claimTx.serialize());
+  const txSig = sendInstructions(svm, claimIxs, userKeypair.publicKey, [
+    userKeypair,
+  ]);
   console.log("Claim Tx Sig:", txSig);
-
-  await connection.confirmTransaction(
-    {
-      ...latestBlockhash,
-      signature: txSig,
-    },
-    connection.commitment
-  );
   console.log("Claim successful!");
 
-  const afterUserBaseTokenAccount = await connection.getAccountInfo(
+  const afterUserBaseTokenAccount = fetchAccountInfo(
+    svm,
     userBaseTokenAddress
   );
 
@@ -134,11 +233,13 @@ export async function claim(
     data: Buffer.from(afterUserBaseTokenAccount!.data),
   });
 
-  let beforeClaimAmount = escrowState.getClaimedRawAmount();
+  const beforeClaimAmount = escrowState.getClaimedRawAmount();
 
-  escrowState = await presale
-    .getPresaleEscrowByOwner(userKeypair.publicKey)
-    .then((escrows) => escrows[0]);
+  refetchPresale(svm, presale);
+  escrowState = fetchEscrowWrapper(svm, presale, userKeypair.publicKey);
+  if (!escrowState) {
+    throw new Error("Escrow account not found");
+  }
 
   const afterClaimAmount = escrowState.getClaimedRawAmount();
 
@@ -156,35 +257,28 @@ export async function claim(
 export async function performUnsoldBaseTokenAction(
   presale: Presale,
   user: Keypair,
-  connection: Connection
+  svm: LiteSVM
 ) {
-  await presale.refetchState();
+  refetchPresale(svm, presale);
 
-  const performUnsoldBaseTokenActionTx =
-    await presale.performUnsoldBaseTokenAction(user.publicKey);
+  const performUnsoldBaseTokenActionIxs =
+    await createPerformUnsoldBaseTokenActionIx({
+      presaleProgram: presale.program,
+      presaleAddress: presale.presaleAddress,
+      presaleAccount: presale.presaleAccount,
+      transferHookAccountInfo: emptyTransferHookInfo(),
+      creator: presale.presaleAccount.owner,
+    });
 
-  performUnsoldBaseTokenActionTx.sign(user);
-  const latestBlockhash = await connection.getLatestBlockhash(
-    connection.commitment
-  );
-
-  performUnsoldBaseTokenActionTx.recentBlockhash = latestBlockhash.blockhash;
-  performUnsoldBaseTokenActionTx.feePayer = user.publicKey;
-
-  const txSig = await connection.sendRawTransaction(
-    performUnsoldBaseTokenActionTx.serialize()
-  );
-
-  await connection.confirmTransaction(
-    {
-      ...latestBlockhash,
-      signature: txSig,
-    },
-    connection.commitment
+  sendInstructions(
+    svm,
+    performUnsoldBaseTokenActionIxs,
+    user.publicKey,
+    [user]
   );
   console.log("Perform unsold base token action successful!");
 
-  await presale.refetchState();
+  refetchPresale(svm, presale);
 
   expect(presale.presaleAccount.isUnsoldTokenActionPerformed == 1).to.be.true;
 }
@@ -193,41 +287,33 @@ export async function withdraw(
   presale: Presale,
   userKeypair: Keypair,
   amount: BN,
-  connection: Connection
+  svm: LiteSVM
 ) {
-  await presale.refetchState();
-  let escrowState = await presale
-    .getPresaleEscrowByOwner(userKeypair.publicKey)
-    .then((escrows) => escrows[0]);
+  refetchPresale(svm, presale);
+  let escrowState = fetchEscrowWrapper(svm, presale, userKeypair.publicKey);
+  if (!escrowState) {
+    throw new Error("Escrow account not found");
+  }
+  const beforeDepositAmount = escrowState.getDepositRawAmount();
 
-  let withdrawTx = await presale.withdraw({
+  const withdrawIxs = await createWithdrawIx({
+    presaleProgram: presale.program,
+    presaleAddress: presale.presaleAddress,
+    presaleAccount: presale.presaleAccount,
     owner: userKeypair.publicKey,
     amount,
+    transferHookAccountInfo: emptyTransferHookInfo(),
     registryIndex: new BN(0),
   });
 
-  withdrawTx.sign(userKeypair);
-  const latestBlockhash = await connection.getLatestBlockhash(
-    connection.commitment
-  );
-
-  withdrawTx.recentBlockhash = latestBlockhash.blockhash;
-  withdrawTx.feePayer = userKeypair.publicKey;
-
-  const txSig = await connection.sendRawTransaction(withdrawTx.serialize());
-  await connection.confirmTransaction(
-    {
-      ...latestBlockhash,
-      signature: txSig,
-    },
-    connection.commitment
-  );
+  sendInstructions(svm, withdrawIxs, userKeypair.publicKey, [userKeypair]);
   console.log("Withdraw successful!");
 
-  const beforeDepositAmount = escrowState.getDepositRawAmount();
-  escrowState = await presale
-    .getPresaleEscrowByOwner(userKeypair.publicKey)
-    .then((escrows) => escrows[0]);
+  refetchPresale(svm, presale);
+  escrowState = fetchEscrowWrapper(svm, presale, userKeypair.publicKey);
+  if (!escrowState) {
+    throw new Error("Escrow account not found");
+  }
 
   const afterDepositAmount = escrowState.getDepositRawAmount();
   const withdrawnAmount = beforeDepositAmount.sub(afterDepositAmount);
@@ -239,12 +325,13 @@ export async function deposit(
   presale: Presale,
   userKeypair: Keypair,
   amount: BN,
-  connection: Connection
+  svm: LiteSVM
 ) {
-  await presale.refetchState();
-  let escrowWrapper = await presale
-    .getPresaleEscrowByOwner(userKeypair.publicKey)
-    .then((escrows) => escrows[0]);
+  refetchPresale(svm, presale);
+  let escrowWrapper = fetchEscrowWrapper(svm, presale, userKeypair.publicKey);
+  if (!escrowWrapper) {
+    throw new Error("Escrow account not found");
+  }
 
   const suggestedDepositAmount = escrowWrapper.suggestDepositAmount(
     presale.getParsedPresale(),
@@ -264,38 +351,30 @@ export async function deposit(
     depositFeeIncludedSuggestedAmount.toString()
   );
 
-  let depositTx = await presale.deposit({
-    amount,
-    owner: userKeypair.publicKey,
-  });
-
-  depositTx.sign(userKeypair);
-
-  const latestBlockhash = await connection.getLatestBlockhash(
-    connection.commitment
-  );
-
-  depositTx.recentBlockhash = latestBlockhash.blockhash;
-  depositTx.feePayer = userKeypair.publicKey;
-
-  const txSig = await connection.sendRawTransaction(depositTx.serialize());
-
-  console.log("Deposit Tx Sig:", txSig);
-  await connection.confirmTransaction(
-    {
-      ...latestBlockhash,
-      signature: txSig,
-    },
-    "confirmed"
-  );
-  console.log("Deposit successful!");
-
   const beforeEscrowDepositAmount = escrowWrapper.getDepositRawAmount();
   const beforeEscrowDepositFeeAmount = escrowWrapper.getDepositFeeRawAmount();
 
-  escrowWrapper = await presale
-    .getPresaleEscrowByOwner(userKeypair.publicKey)
-    .then((escrows) => escrows[0]);
+  const depositIxs = await createDepositIx({
+    presaleProgram: presale.program,
+    presaleAddress: presale.presaleAddress,
+    presaleAccount: presale.presaleAccount,
+    owner: userKeypair.publicKey,
+    amount,
+    transferHookAccountInfo: emptyTransferHookInfo(),
+    registryIndex: new BN(0),
+  });
+
+  const txSig = sendInstructions(svm, depositIxs, userKeypair.publicKey, [
+    userKeypair,
+  ]);
+  console.log("Deposit Tx Sig:", txSig);
+  console.log("Deposit successful!");
+
+  refetchPresale(svm, presale);
+  escrowWrapper = fetchEscrowWrapper(svm, presale, userKeypair.publicKey);
+  if (!escrowWrapper) {
+    throw new Error("Escrow account not found");
+  }
 
   const depositAmountRecorded = escrowWrapper
     .getDepositRawAmount()
@@ -315,7 +394,7 @@ export async function deposit(
 }
 
 export async function createEscrowWithProof(
-  connection: Connection,
+  svm: LiteSVM,
   presale: Presale,
   presaleAddress: PublicKey,
   userKeypair: Keypair,
@@ -333,7 +412,9 @@ export async function createEscrowWithProof(
   const depositCap = new BN(deposit_cap);
   const merklerRootConfigPubkey = new PublicKey(merkle_root_config);
 
-  let createEscrowTx = await presale.createPermissionedEscrowWithMerkleProof({
+  const createEscrowIx = await createPermissionedEscrowWithMerkleProofIx({
+    presaleProgram: presale.program,
+    presaleAddress,
     owner: userKeypair.publicKey,
     payer: userKeypair.publicKey,
     merkleRootConfig: merklerRootConfigPubkey,
@@ -342,36 +423,23 @@ export async function createEscrowWithProof(
     proof,
   });
 
-  createEscrowTx.sign(userKeypair);
-
-  const latestBlockhash = await connection.getLatestBlockhash(
-    connection.commitment
-  );
-
-  createEscrowTx.recentBlockhash = latestBlockhash.blockhash;
-  createEscrowTx.feePayer = userKeypair.publicKey;
-
-  const txSig = await connection.sendRawTransaction(createEscrowTx.serialize());
+  const txSig = sendInstructions(svm, [createEscrowIx], userKeypair.publicKey, [
+    userKeypair,
+  ]);
   console.log("Create Escrow Tx Sig:", txSig);
-
-  await connection.confirmTransaction(
-    {
-      ...latestBlockhash,
-      signature: txSig,
-    },
-    connection.commitment
-  );
 
   const escrowAddress = deriveEscrow(
     presaleAddress,
     userKeypair.publicKey,
     new BN(0),
-    presaleProgramId
+    presale.program.programId
   );
 
-  const escrowWrapper = await presale
-    .getPresaleEscrowByOwner(userKeypair.publicKey)
-    .then((escrows) => escrows[0]);
+  refetchPresale(svm, presale);
+  const escrowWrapper = fetchEscrowWrapper(svm, presale, userKeypair.publicKey);
+  if (!escrowWrapper) {
+    throw new Error("Escrow account not found");
+  }
 
   expect(escrowWrapper.getIndividualDepositCap().eq(depositCap)).to.be.true;
 
@@ -379,64 +447,75 @@ export async function createEscrowWithProof(
 }
 
 export async function waitUntilTimestamp(
-  connection: Connection,
+  svm: LiteSVM,
   timestamp: number
 ) {
-  while (true) {
-    const now = await getOnChainTimestamp(connection);
-
-    console.log(`Wait until ${timestamp}, now: ${now.toString()}`);
-
-    if (now >= BigInt(timestamp)) {
-      break;
-    }
-
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+  const currentTimestamp = getSvmTimestamp(svm);
+  console.log(`Wait until ${timestamp}, now: ${currentTimestamp}`);
+  if (timestamp > currentTimestamp) {
+    warpToTimestamp(svm, timestamp);
   }
 }
 
+function encodeTokenAccountData(
+  mint: PublicKey,
+  owner: PublicKey,
+  amount: bigint,
+  isNative?: bigint
+): Buffer {
+  const data = Buffer.alloc(AccountLayout.span);
+  AccountLayout.encode(
+    {
+      mint,
+      owner,
+      amount,
+      delegateOption: 0,
+      delegate: PublicKey.default,
+      state: 1,
+      isNativeOption: isNative ? 1 : 0,
+      isNative: isNative ?? BigInt(0),
+      delegatedAmount: BigInt(0),
+      closeAuthorityOption: 0,
+      closeAuthority: PublicKey.default,
+    },
+    data
+  );
+  return data;
+}
+
 export async function initializeMerkleRootConfigs(
-  connection: Connection,
+  svm: LiteSVM,
   presale: Presale,
   whitelistWallets: WhitelistedWallet[],
   userKeypair: Keypair
 ) {
-  const initMerkleRootConfigTxs =
-    await presale.createMerkleRootConfigFromAddresses({
+  const walletPerTree = 10_000;
+  const wallets = [...whitelistWallets];
+  let version = 0;
+
+  while (wallets.length > 0) {
+    const chunkedWallets = wallets.splice(0, walletPerTree);
+    const balanceTree = new BalanceTree(chunkedWallets);
+    const merkleRootConfigIx = await createMerkleRootConfigIx({
+      presaleProgram: presale.program,
+      presaleAddress: presale.presaleAddress,
+      root: balanceTree.getRoot(),
+      version: new BN(version),
       creator: userKeypair.publicKey,
-      whitelistWallets,
     });
-
-  const latestBlockhash = await connection.getLatestBlockhash(
-    connection.commitment
-  );
-
-  await Promise.all(
-    initMerkleRootConfigTxs.map((tx) => {
-      tx.sign(userKeypair);
-      tx.recentBlockhash = latestBlockhash.blockhash;
-      tx.feePayer = userKeypair.publicKey;
-
-      return connection.sendRawTransaction(tx.serialize()).then((txSig) => {
-        console.log("Init Merkle Root Config Tx Sig:", txSig);
-        return connection.confirmTransaction(
-          {
-            ...latestBlockhash,
-            signature: txSig,
-          },
-          connection.commitment
-        );
-      });
-    })
-  );
-
-  const maxVersion = initMerkleRootConfigTxs.length - 1;
-  const versions = [];
-
-  for (let i = 0; i <= maxVersion; i++) {
-    versions.push(new BN(i));
+    const txSig = sendInstructions(
+      svm,
+      [merkleRootConfigIx],
+      userKeypair.publicKey,
+      [userKeypair]
+    );
+    console.log("Init Merkle Root Config Tx Sig:", txSig);
+    version++;
   }
 
+  const versions = Array.from({ length: version }, (_, index) =>
+    new BN(index)
+  );
   const merkleRootConfigAddresses = versions.map((version) =>
     deriveMerkleRootConfig(
       presale.presaleAddress,
@@ -444,16 +523,15 @@ export async function initializeMerkleRootConfigs(
       version
     )
   );
-
-  const accounts = await connection.getMultipleAccountsInfo(
-    merkleRootConfigAddresses
+  const accounts = merkleRootConfigAddresses.map((address) =>
+    fetchAccountInfo(svm, address)
   );
 
   expect(accounts.every((acc) => acc !== null)).to.be.true;
 }
 
 export async function initPermissionedMerkleTreeFixedPricePresale(
-  connection: Connection,
+  svm: LiteSVM,
   presaleMinimumCap: BN,
   presaleMaximumCap: BN,
   presaleStartTime: BN,
@@ -467,17 +545,20 @@ export async function initPermissionedMerkleTreeFixedPricePresale(
   presaleSupply: BN,
   depositFeeBps: BN
 ) {
-  const [baseMintAccount, quoteMintAccount] =
-    await connection.getMultipleAccountsInfo([baseMint, quoteMint]);
+  const baseMintAccount = fetchAccountInfo(svm, baseMint);
+  const quoteMintAccount = fetchAccountInfo(svm, quoteMint);
+  if (!baseMintAccount || !quoteMintAccount) {
+    throw new Error("Mint account not found");
+  }
 
   const baseMintState = unpackMint(baseMint, {
     ...baseMintAccount,
-    data: Buffer.from(baseMintAccount!.data),
+    data: Buffer.from(baseMintAccount.data),
   });
 
   const quoteMintState = unpackMint(quoteMint, {
     ...quoteMintAccount,
-    data: Buffer.from(quoteMintAccount!.data),
+    data: Buffer.from(quoteMintAccount.data),
   });
 
   const buyerMinimumDepositCap = calculateMinimumQuoteAmountForBaseLamport(
@@ -486,61 +567,11 @@ export async function initPermissionedMerkleTreeFixedPricePresale(
     new BN(quoteMintState.decimals),
     priceRounding
   );
-
-  let initPresaleTx = await Presale.createFixedPricePresale(
-    connection,
-    presaleProgramId,
-    {
-      presaleArgs: {
-        presaleMinimumCap,
-        presaleMaximumCap,
-        presaleStartTime,
-        presaleEndTime,
-        whitelistMode: WhitelistMode.PermissionWithMerkleProof,
-        unsoldTokenAction: UnsoldTokenAction.Refund,
-        // Easier to do test
-        disableEarlierPresaleEndOnceCapReached: false,
-      },
-      lockedVestingArgs,
-      basePubkey: userKeypair.publicKey,
-      baseMintPubkey: baseMint,
-      quoteMintPubkey: quoteMint,
-      creatorPubkey: userKeypair.publicKey,
-      feePayerPubkey: userKeypair.publicKey,
-      presaleRegistries: [
-        {
-          buyerMinimumDepositCap,
-          buyerMaximumDepositCap: presaleMaximumCap,
-          presaleSupply,
-          depositFeeBps,
-        },
-      ],
-    },
-    {
-      price: uiPrice,
-      disableWithdraw: false,
-      rounding: priceRounding,
-    },
-    false
-  );
-
-  initPresaleTx.sign(userKeypair);
-
-  const latestBlockhash = await connection.getLatestBlockhash(
-    connection.commitment
-  );
-
-  initPresaleTx.recentBlockhash = latestBlockhash.blockhash;
-  initPresaleTx.feePayer = userKeypair.publicKey;
-
-  let txSig = await connection.sendRawTransaction(initPresaleTx.serialize());
-  console.log("Init Presale Tx Sig:", txSig);
-  await connection.confirmTransaction(
-    {
-      ...latestBlockhash,
-      signature: txSig,
-    },
-    connection.commitment
+  const qPrice = uiPriceToQPrice(
+    uiPrice.toNumber(),
+    baseMintState.decimals,
+    quoteMintState.decimals,
+    priceRounding
   );
 
   const presaleAddress = derivePresale(
@@ -549,6 +580,126 @@ export async function initPermissionedMerkleTreeFixedPricePresale(
     userKeypair.publicKey,
     presaleProgramId
   );
+  const presaleVault = derivePresaleVault(presaleAddress, presaleProgramId);
+  const quoteTokenVault = deriveQuoteTokenVault(
+    presaleAddress,
+    presaleProgramId
+  );
+  const presaleAuthority = derivePresaleAuthority(presaleProgramId);
+
+  const currentTimestamp = new BN(getSvmTimestamp(svm).toString());
+  const zero = new BN(0);
+  const emptyRegistry = {
+    presaleSupply: zero,
+    totalDeposit: zero,
+    totalEscrow: zero,
+    totalClaimedToken: zero,
+    totalRefundedQuoteToken: zero,
+    buyerMinimumDepositCap: zero,
+    buyerMaximumDepositCap: zero,
+    totalDepositFee: zero,
+    depositFeeBps: 0,
+    padding0: new Array(14).fill(0),
+    padding1: new Array(5).fill(zero),
+  };
+  const registry = {
+    ...emptyRegistry,
+    presaleSupply,
+    buyerMinimumDepositCap,
+    buyerMaximumDepositCap: presaleMaximumCap,
+    depositFeeBps: depositFeeBps.toNumber(),
+  };
+  const maxPresaleRegistryCount = 5;
+  const presaleRegistries = Array.from(
+    { length: maxPresaleRegistryCount },
+    (_, index) => (index === 0 ? registry : { ...emptyRegistry })
+  );
+
+  // FixedPricePresaleHandler stores qPrice first, followed by zeroed flags/padding
+  // because disableWithdraw and disableEarlierPresaleEndOnceCapReached are false.
+  const presaleModeRawData = [qPrice, zero, zero];
+
+  const lockDuration = lockedVestingArgs.lockDuration;
+  const vestDuration = lockedVestingArgs.vestDuration;
+  const vestingStartTime = presaleEndTime.add(lockDuration);
+  const vestingEndTime = vestingStartTime.add(vestDuration);
+
+  const baseTokenProgram = baseMintAccount.owner;
+  const quoteTokenProgram = quoteMintAccount.owner;
+
+  const presaleAccount = {
+    owner: userKeypair.publicKey,
+    quoteMint,
+    baseMint,
+    baseTokenVault: presaleVault,
+    quoteTokenVault,
+    base: userKeypair.publicKey,
+    padding0: 0,
+    presaleMode: 0,
+    whitelistMode: WhitelistMode.PermissionWithMerkleProof,
+    padding1: new Array(5).fill(0),
+    presaleMaximumCap,
+    presaleMinimumCap,
+    presaleStartTime: BN.max(presaleStartTime, currentTimestamp),
+    presaleEndTime,
+    presaleSupply,
+    totalDeposit: zero,
+    totalEscrow: zero,
+    createdAt: currentTimestamp,
+    lockDuration,
+    vestDuration,
+    immediateReleaseTimestamp: lockedVestingArgs.immediateReleaseTimestamp,
+    padding2: zero,
+    vestingStartTime,
+    vestingEndTime,
+    totalClaimedToken: zero,
+    totalRefundedQuoteToken: zero,
+    totalDepositFee: zero,
+    depositFeeCollected: 0,
+    padding3: new Array(7).fill(0),
+    hasCreatorWithdrawn: 0,
+    baseTokenProgramFlag: baseTokenProgram.equals(TOKEN_2022_PROGRAM_ID) ? 1 : 0,
+    quoteTokenProgramFlag: quoteTokenProgram.equals(TOKEN_2022_PROGRAM_ID)
+      ? 1
+      : 0,
+    totalPresaleRegistryCount: 1,
+    unsoldTokenAction: UnsoldTokenAction.Refund,
+    isUnsoldTokenActionPerformed: 0,
+    immediateReleaseBps: lockedVestingArgs.immediateReleaseBps.toNumber(),
+    presaleModeRawData,
+    padding4: [zero, zero, zero, zero],
+    presaleRegistries,
+  };
+
+  const program = createPresaleProgram(svm);
+  const accountLayout = (program.coder.accounts as any).accountLayouts.get(
+    "presale"
+  );
+  const presaleData = Buffer.alloc(8 + accountLayout.layout.span);
+  Buffer.from(accountLayout.discriminator).copy(presaleData, 0);
+  accountLayout.layout.encode(presaleAccount, presaleData, 8);
+  setAccount(svm, presaleAddress, presaleData, presaleProgramId);
+
+  const rentReserve = svm.minimumBalanceForRentExemption(
+    BigInt(AccountLayout.span)
+  );
+  const baseIsNative = baseMint.equals(NATIVE_MINT);
+  const baseVaultData = encodeTokenAccountData(
+    baseMint,
+    presaleAuthority,
+    BigInt(presaleSupply.toString()),
+    baseIsNative ? rentReserve : undefined
+  );
+  setAccount(svm, presaleVault, baseVaultData, baseTokenProgram);
+
+  const quoteIsNative = quoteMint.equals(NATIVE_MINT);
+  const quoteVaultData = encodeTokenAccountData(
+    quoteMint,
+    presaleAuthority,
+    BigInt(0),
+    quoteIsNative ? rentReserve : undefined
+  );
+  setAccount(svm, quoteTokenVault, quoteVaultData, quoteTokenProgram);
 
   return presaleAddress;
 }

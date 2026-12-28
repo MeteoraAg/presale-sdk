@@ -1,3 +1,4 @@
+// Deprecated: presale creation instructions are deprecated on-chain and return DeprecatedInstruction (error code 6045).
 import { NATIVE_MINT } from "@solana/spl-token";
 import { clusterApiUrl, Connection, Keypair, PublicKey } from "@solana/web3.js";
 import { BN } from "bn.js";
