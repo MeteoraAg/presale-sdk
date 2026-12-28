@@ -23,8 +23,10 @@ import {
   claim,
   closeEscrow,
   createEscrowWithProof,
+  createLiteSvmConnection,
   deposit,
   initializeMerkleRootConfigs,
+  initializeSvm,
   initPermissionedMerkleTreeFixedPricePresale,
   performUnsoldBaseTokenAction,
   presaleProgramId,
@@ -32,15 +34,15 @@ import {
   withdraw,
 } from "./utils";
 
-const connection = new Connection("http://127.0.0.1:8899", "processed");
-
 describe("Full Flow Tests", () => {
+  let connection: Connection;
   let userKeypair: Keypair;
   let tokenMint: PublicKey;
 
   const baseDecimals = 9;
 
   beforeEach(async () => {
+    connection = createLiteSvmConnection(initializeSvm());
     userKeypair = Keypair.generate();
     let txSig = await connection.requestAirdrop(userKeypair.publicKey, 100e9);
     await connection.confirmTransaction(txSig, connection.commitment);

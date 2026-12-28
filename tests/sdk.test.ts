@@ -27,22 +27,24 @@ import {
 } from "../src";
 import {
   createEscrowWithProof,
+  createLiteSvmConnection,
   deposit,
   initializeMerkleRootConfigs,
+  initializeSvm,
   initPermissionedMerkleTreeFixedPricePresale,
   presaleProgramId,
   waitUntilTimestamp,
 } from "./utils";
 
-const connection = new Connection("http://127.0.0.1:8899", "processed");
-
 describe("SDK test", () => {
+  let connection: Connection;
   let userKeypair: Keypair;
   let tokenMint: PublicKey;
 
   const baseDecimals = 9;
 
   before(async () => {
+    connection = createLiteSvmConnection(initializeSvm());
     userKeypair = Keypair.generate();
     let txSig = await connection.requestAirdrop(userKeypair.publicKey, 100e9);
     await connection.confirmTransaction(txSig, connection.commitment);

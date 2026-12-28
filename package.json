@@ -14,10 +14,10 @@
     "build": "rm -rf dist && tsup",
     "test": "ts-mocha -p tsconfig.json 'tests/**/*.ts'",
     "prelease": "npm publish --tag next",
-    "release": "npm publish --access public",
-    "start-validator": "rm -rf test-ledger && solana-test-validator --bpf-program presSVxnf9UU8jMxhgSMqaRwNiT36qeBdNeTRKjTdbj ./tests/fixtures/presale.so --reset"
+    "release": "npm publish --access public"
   },
   "devDependencies": {
+    "@solana/kit": "8.6.0",
     "@types/bn.js": "^5.2.0",
     "@types/chai": "^4.3.20",
     "@types/express": "^5.0.3",
@@ -26,6 +26,7 @@
     "chai": "^4.5.0",
     "express": "^5.1.0",
     "fast-check": "^4.3.0",
+    "litesvm": "1.6.4",
     "mocha": "^11.7.4",
     "ts-mocha": "^11.1.0",
     "tsup": "^8.5.0",

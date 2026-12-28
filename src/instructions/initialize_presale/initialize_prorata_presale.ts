@@ -30,6 +30,8 @@ import { AccountsType, PresaleMode } from "../../type";
  * the instruction for initializing a presale with prorata mode, including tokenomics, presale parameters,
  * and optional locked vesting parameters. It also handles associated token accounts and transfer hook slices.
  *
+ * @deprecated `initialize_presale` is deprecated on-chain and returns `DeprecatedInstruction`
+ * (error code 6045).
  * @param params - The parameters required to create the initialize presale instruction.
  * @param params.program - The Anchor program instance.
  * @param params.tokenomicArgs - Arguments specifying the tokenomics of the presale.

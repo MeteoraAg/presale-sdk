@@ -23,6 +23,8 @@ import { AccountsType, PresaleMode } from "../../type";
  * for initializing a presale with specified tokenomics, presale parameters, and optional locked vesting parameters.
  * It supports transfer hooks and handles associated token accounts for both base and quote tokens.
  *
+ * @deprecated `initialize_presale` is deprecated on-chain and returns `DeprecatedInstruction`
+ * (error code 6045).
  * @param params - The parameters required to initialize the FCFS presale.
  * @param params.program - The Anchor program instance for the presale.
  * @param params.tokenomicArgs - The tokenomics configuration for the presale.

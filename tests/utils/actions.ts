@@ -5,22 +5,35 @@ import {
   deriveEscrow,
   deriveMerkleRootConfig,
   derivePresale,
+  derivePresaleAuthority,
+  derivePresaleVault,
+  deriveQuoteTokenVault,
   getOnChainTimestamp,
   ILockedVestingArgs,
   Presale,
   Rounding,
+  uiPriceToQPrice,
   UnsoldTokenAction,
   WhitelistMode,
 } from "../../src";
 import BN from "bn.js";
 import { expect } from "chai";
 import {
+  AccountLayout,
   getAssociatedTokenAddressSync,
+  NATIVE_MINT,
+  TOKEN_2022_PROGRAM_ID,
   unpackAccount,
   unpackMint,
 } from "@solana/spl-token";
 import { WhitelistedWallet } from "../../libs/merkle_tree";
 import Decimal from "decimal.js";
+import { Program } from "@coral-xyz/anchor";
+import { address, lamports } from "@solana/kit";
+import { LiteSVM } from "litesvm";
+import PresaleIDL from "../../src/idl/presale.json";
+import type { Presale as PresaleTypes } from "../../src/idl/presale";
+import { getSvm, warpToTimestamp } from "./svm";
 
 export const presaleProgramId = new PublicKey(
   "presSVxnf9UU8jMxhgSMqaRwNiT36qeBdNeTRKjTdbj"
@@ -382,17 +395,56 @@ export async function waitUntilTimestamp(
   connection: Connection,
   timestamp: number
 ) {
-  while (true) {
-    const now = await getOnChainTimestamp(connection);
-
-    console.log(`Wait until ${timestamp}, now: ${now.toString()}`);
-
-    if (now >= BigInt(timestamp)) {
-      break;
-    }
-
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+  const svm = getSvm(connection);
+  const currentTimestamp = Number(svm.getClock().unixTimestamp);
+  console.log(`Wait until ${timestamp}, now: ${currentTimestamp}`);
+  if (timestamp > currentTimestamp) {
+    warpToTimestamp(svm, timestamp);
   }
+}
+
+function setSvmAccount(
+  svm: LiteSVM,
+  pubkey: PublicKey,
+  data: Uint8Array,
+  owner: PublicKey
+) {
+  svm.setAccount({
+    address: address(pubkey.toBase58()),
+    data,
+    executable: false,
+    lamports: lamports(
+      svm.minimumBalanceForRentExemption(BigInt(data.length))
+    ),
+    programAddress: address(owner.toBase58()),
+    space: BigInt(data.length),
+  });
+}
+
+function encodeTokenAccountData(
+  mint: PublicKey,
+  owner: PublicKey,
+  amount: bigint,
+  isNative?: bigint
+): Buffer {
+  const data = Buffer.alloc(AccountLayout.span);
+  AccountLayout.encode(
+    {
+      mint,
+      owner,
+      amount,
+      delegateOption: 0,
+      delegate: PublicKey.default,
+      state: 1,
+      isNativeOption: isNative ? 1 : 0,
+      isNative: isNative ?? BigInt(0),
+      delegatedAmount: BigInt(0),
+      closeAuthorityOption: 0,
+      closeAuthority: PublicKey.default,
+    },
+    data
+  );
+  return data;
 }
 
 export async function initializeMerkleRootConfigs(
@@ -467,6 +519,7 @@ export async function initPermissionedMerkleTreeFixedPricePresale(
   presaleSupply: BN,
   depositFeeBps: BN
 ) {
+  const svm = getSvm(connection);
   const [baseMintAccount, quoteMintAccount] =
     await connection.getMultipleAccountsInfo([baseMint, quoteMint]);
 
@@ -486,61 +539,11 @@ export async function initPermissionedMerkleTreeFixedPricePresale(
     new BN(quoteMintState.decimals),
     priceRounding
   );
-
-  let initPresaleTx = await Presale.createFixedPricePresale(
-    connection,
-    presaleProgramId,
-    {
-      presaleArgs: {
-        presaleMinimumCap,
-        presaleMaximumCap,
-        presaleStartTime,
-        presaleEndTime,
-        whitelistMode: WhitelistMode.PermissionWithMerkleProof,
-        unsoldTokenAction: UnsoldTokenAction.Refund,
-        // Easier to do test
-        disableEarlierPresaleEndOnceCapReached: false,
-      },
-      lockedVestingArgs,
-      basePubkey: userKeypair.publicKey,
-      baseMintPubkey: baseMint,
-      quoteMintPubkey: quoteMint,
-      creatorPubkey: userKeypair.publicKey,
-      feePayerPubkey: userKeypair.publicKey,
-      presaleRegistries: [
-        {
-          buyerMinimumDepositCap,
-          buyerMaximumDepositCap: presaleMaximumCap,
-          presaleSupply,
-          depositFeeBps,
-        },
-      ],
-    },
-    {
-      price: uiPrice,
-      disableWithdraw: false,
-      rounding: priceRounding,
-    },
-    false
-  );
-
-  initPresaleTx.sign(userKeypair);
-
-  const latestBlockhash = await connection.getLatestBlockhash(
-    connection.commitment
-  );
-
-  initPresaleTx.recentBlockhash = latestBlockhash.blockhash;
-  initPresaleTx.feePayer = userKeypair.publicKey;
-
-  let txSig = await connection.sendRawTransaction(initPresaleTx.serialize());
-  console.log("Init Presale Tx Sig:", txSig);
-  await connection.confirmTransaction(
-    {
-      ...latestBlockhash,
-      signature: txSig,
-    },
-    connection.commitment
+  const qPrice = uiPriceToQPrice(
+    uiPrice.toNumber(),
+    baseMintState.decimals,
+    quoteMintState.decimals,
+    priceRounding
   );
 
   const presaleAddress = derivePresale(
@@ -549,6 +552,134 @@ export async function initPermissionedMerkleTreeFixedPricePresale(
     userKeypair.publicKey,
     presaleProgramId
   );
+  const presaleVault = derivePresaleVault(presaleAddress, presaleProgramId);
+  const quoteTokenVault = deriveQuoteTokenVault(
+    presaleAddress,
+    presaleProgramId
+  );
+  const presaleAuthority = derivePresaleAuthority(presaleProgramId);
+
+  const currentTimestamp = new BN(
+    (await getOnChainTimestamp(connection)).toString()
+  );
+  const zero = new BN(0);
+  const emptyRegistry = {
+    presaleSupply: zero,
+    totalDeposit: zero,
+    totalEscrow: zero,
+    totalClaimedToken: zero,
+    totalRefundedQuoteToken: zero,
+    buyerMinimumDepositCap: zero,
+    buyerMaximumDepositCap: zero,
+    totalDepositFee: zero,
+    depositFeeBps: 0,
+    padding0: new Array(14).fill(0),
+    padding1: new Array(5).fill(zero),
+  };
+  const registry = {
+    ...emptyRegistry,
+    presaleSupply,
+    buyerMinimumDepositCap,
+    buyerMaximumDepositCap: presaleMaximumCap,
+    depositFeeBps: depositFeeBps.toNumber(),
+  };
+  const maxPresaleRegistryCount = 5;
+  const presaleRegistries = Array.from(
+    { length: maxPresaleRegistryCount },
+    (_, index) => (index === 0 ? registry : { ...emptyRegistry })
+  );
+
+  // FixedPricePresaleHandler stores qPrice first, followed by zeroed flags/padding
+  // because disableWithdraw and disableEarlierPresaleEndOnceCapReached are false.
+  const presaleModeRawData = [qPrice, zero, zero];
+
+  const lockDuration = lockedVestingArgs.lockDuration;
+  const vestDuration = lockedVestingArgs.vestDuration;
+  const vestingStartTime = presaleEndTime.add(lockDuration);
+  const vestingEndTime = vestingStartTime.add(vestDuration);
+
+  const baseTokenProgram = baseMintAccount!.owner;
+  const quoteTokenProgram = quoteMintAccount!.owner;
+
+  const presaleAccount = {
+    owner: userKeypair.publicKey,
+    quoteMint,
+    baseMint,
+    baseTokenVault: presaleVault,
+    quoteTokenVault,
+    base: userKeypair.publicKey,
+    padding0: 0,
+    presaleMode: 0,
+    whitelistMode: WhitelistMode.PermissionWithMerkleProof,
+    padding1: new Array(5).fill(0),
+    presaleMaximumCap,
+    presaleMinimumCap,
+    presaleStartTime: BN.max(presaleStartTime, currentTimestamp),
+    presaleEndTime,
+    presaleSupply,
+    totalDeposit: zero,
+    totalEscrow: zero,
+    createdAt: currentTimestamp,
+    lockDuration,
+    vestDuration,
+    immediateReleaseTimestamp: lockedVestingArgs.immediateReleaseTimestamp,
+    padding2: zero,
+    vestingStartTime,
+    vestingEndTime,
+    totalClaimedToken: zero,
+    totalRefundedQuoteToken: zero,
+    totalDepositFee: zero,
+    depositFeeCollected: 0,
+    padding3: new Array(7).fill(0),
+    hasCreatorWithdrawn: 0,
+    baseTokenProgramFlag: baseTokenProgram.equals(TOKEN_2022_PROGRAM_ID) ? 1 : 0,
+    quoteTokenProgramFlag: quoteTokenProgram.equals(TOKEN_2022_PROGRAM_ID)
+      ? 1
+      : 0,
+    totalPresaleRegistryCount: 1,
+    unsoldTokenAction: UnsoldTokenAction.Refund,
+    isUnsoldTokenActionPerformed: 0,
+    immediateReleaseBps: lockedVestingArgs.immediateReleaseBps.toNumber(),
+    presaleModeRawData,
+    padding4: [zero, zero, zero, zero],
+    presaleRegistries,
+  };
+
+  const program = new Program<PresaleTypes>(
+    {
+      ...PresaleIDL,
+      address: presaleProgramId.toBase58(),
+    } as PresaleTypes,
+    { connection }
+  );
+  const accountLayout = (program.coder.accounts as any).accountLayouts.get(
+    "presale"
+  );
+  const presaleData = Buffer.alloc(8 + accountLayout.layout.span);
+  Buffer.from(accountLayout.discriminator).copy(presaleData, 0);
+  accountLayout.layout.encode(presaleAccount, presaleData, 8);
+  setSvmAccount(svm, presaleAddress, presaleData, presaleProgramId);
+
+  const rentReserve = svm.minimumBalanceForRentExemption(
+    BigInt(AccountLayout.span)
+  );
+  const baseIsNative = baseMint.equals(NATIVE_MINT);
+  const baseVaultData = encodeTokenAccountData(
+    baseMint,
+    presaleAuthority,
+    BigInt(presaleSupply.toString()),
+    baseIsNative ? rentReserve : undefined
+  );
+  setSvmAccount(svm, presaleVault, baseVaultData, baseTokenProgram);
+
+  const quoteIsNative = quoteMint.equals(NATIVE_MINT);
+  const quoteVaultData = encodeTokenAccountData(
+    quoteMint,
+    presaleAuthority,
+    BigInt(0),
+    quoteIsNative ? rentReserve : undefined
+  );
+  setSvmAccount(svm, quoteTokenVault, quoteVaultData, quoteTokenProgram);
 
   return presaleAddress;
 }

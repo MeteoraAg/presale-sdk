@@ -43,6 +43,8 @@ interface ICreateInitializeFixedPricePresaleArgsIxParams {
  * This function derives the necessary presale and extra argument accounts, then constructs
  * the instruction using the Anchor program's method for initializing fixed price presale arguments.
  *
+ * @deprecated `initialize_fixed_price_presale_args` is deprecated on-chain and returns
+ * `DeprecatedInstruction` (error code 6045).
  * @param params - The parameters required to create the instruction, including program instance,
  *                 mint public keys, base account, owner, unsold token action, fee payer, and price.
  * @returns A promise that resolves to the constructed `TransactionInstruction`.
@@ -91,6 +93,10 @@ export async function createInitializeFixedPricePresaleArgsIx(
   return ix;
 }
 
+/**
+ * @deprecated `initialize_presale` and `initialize_fixed_price_presale_args` are deprecated on-chain
+ * and return `DeprecatedInstruction` (error code 6045).
+ */
 export async function createInitializeFixedPricePresaleIx(
   presaleParams: ICreateInitializePresaleIxParams,
   fixedPriceParams: ICreateInitializeFixedPricePresaleArgsIxParams

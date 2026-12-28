@@ -285,6 +285,8 @@ export class Presale {
    * a prorata presale on the specified Solana program. It prepares the necessary instruction
    * and sets the transaction's fee payer and blockhash.
    *
+   * @deprecated `initialize_presale` is deprecated on-chain and returns `DeprecatedInstruction`
+   * (error code 6045).
    * @param connection - The Solana connection object used to interact with the network.
    * @param programId - The public key of the presale program.
    * @param params - The parameters required to initialize the presale, excluding the program reference.
@@ -315,6 +317,8 @@ export class Presale {
    * This method constructs the required instruction for initializing an FCFS presale,
    * fetches the latest blockhash, and returns a `Transaction` object ready to be signed and sent.
    *
+   * @deprecated `initialize_presale` is deprecated on-chain and returns `DeprecatedInstruction`
+   * (error code 6045).
    * @param connection - The Solana connection object used to interact with the blockchain.
    * @param programId - The public key of the presale program.
    * @param params - The parameters required to initialize the presale, excluding the program reference.
@@ -346,6 +350,8 @@ export class Presale {
    * This method fetches mint account information, prepares the presale program,
    * constructs the initialization instruction, and returns a transaction ready to be signed and sent.
    *
+   * @deprecated `initialize_presale` and `initialize_fixed_price_presale_args` are deprecated on-chain
+   * and return `DeprecatedInstruction` (error code 6045).
    * @param connection - The Solana connection object.
    * @param programId - The public key of the presale program.
    * @param presaleParams - Parameters for initializing the presale, excluding the program reference.
